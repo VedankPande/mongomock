@@ -29,11 +29,13 @@ try:
     from bson import decimal128
     from bson import Regex
     from bson.errors import InvalidDocument
+    from bson.errors import InvalidId
 
     decimal_support = True
     _RE_TYPES = (helpers.RE_TYPE, Regex)
 except ImportError:
     InvalidDocument = OperationFailure
+    InvalidId = ValueError
     decimal_support = False
     _RE_TYPES = (helpers.RE_TYPE,)
 
@@ -175,6 +177,16 @@ type_convertion_operators = [
     '$arrayToObject',
     '$objectToArray',
 ]
+
+
+_CONVERT_OPERATORS = {
+    'int': '$toInt',
+    'long': '$toLong',
+    'string': '$toString',
+    'objectId': '$toObjectId',
+}
+_CONVERT_TYPE_NAMES = {2: 'string', 7: 'objectId', 16: 'int', 18: 'long'}
+
 type_operators = [
     '$isNumber',
     '$isArray',
@@ -1041,6 +1053,31 @@ class _Parser:
 
             return [{'k': k, 'v': v} for k, v in parsed.items()]
 
+        # Document: https://www.mongodb.com/docs/manual/reference/operator/aggregation/convert/
+        if operator == '$convert':
+            if not isinstance(values, dict) or 'input' not in values or 'to' not in values:
+                raise OperationFailure("$convert requires both 'input' and 'to'")
+            try:
+                parsed = self.parse(values['input'])
+            except KeyError:
+                parsed = None
+            if parsed is None or parsed is NOTHING:
+                return self.parse(values['onNull']) if 'onNull' in values else None
+            target = self.parse(values['to'])
+            target = _CONVERT_TYPE_NAMES.get(target, target)
+            if target not in _CONVERT_OPERATORS:
+                raise NotImplementedError(
+                    f"$convert to '{target}' is currently not implemented in Mongomock."
+                )
+            try:
+                return self._handle_type_convertion_operator(_CONVERT_OPERATORS[target], values['input'])
+            except (ValueError, TypeError, ArithmeticError, InvalidId, OperationFailure) as err:
+                if 'onError' in values:
+                    return self.parse(values['onError'])
+                raise OperationFailure(
+                    f"Failed to convert '{parsed}' to {target} in $convert with no onError value"
+                ) from err
+
         raise NotImplementedError(
             f"Although '{operator}' is a valid type conversion operator for the "
             f'aggregation pipeline, it is currently not implemented '
@@ -1294,7 +1331,10 @@ def _handle_lookup_stage(in_collection, database, options, user_vars):
             if let:
                 doc_user_vars = dict(user_vars or {})
                 for var, expr in let.items():
-                    doc_user_vars[var] = _parse_expression(expr, doc, user_vars=user_vars)
+                    try:
+                        doc_user_vars[var] = _parse_expression(expr, doc, user_vars=user_vars)
+                    except KeyError:
+                        doc_user_vars[var] = NOTHING
             else:
                 doc_user_vars = user_vars
 

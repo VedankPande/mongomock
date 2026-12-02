@@ -1,3 +1,4 @@
+import functools
 import itertools
 import numbers
 import operator
@@ -95,7 +96,7 @@ class _Filterer:
             if key in LOGICAL_OPERATOR_MAP:
                 if not search:
                     raise OperationFailure('BadValue $and/$or/$nor must be a nonempty array')
-                if not LOGICAL_OPERATOR_MAP[key](document, search, self.apply):
+                if not LOGICAL_OPERATOR_MAP[key](document, search, functools.partial(self.apply, user_vars=user_vars)):
                     return False
                 continue
             if key == '$expr':
@@ -164,7 +165,7 @@ class _Filterer:
                 elif key in LOGICAL_OPERATOR_MAP:
                     if not search:
                         raise OperationFailure('BadValue $and/$or/$nor must be a nonempty array')
-                    is_match = LOGICAL_OPERATOR_MAP[key](document, search, self.apply)
+                    is_match = LOGICAL_OPERATOR_MAP[key](document, search, functools.partial(self.apply, user_vars=user_vars))
                 elif isinstance(doc_val, (list, tuple)):
                     is_match = search in doc_val or search == doc_val
                     if isinstance(search, ObjectId):

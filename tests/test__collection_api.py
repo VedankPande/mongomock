@@ -7613,6 +7613,132 @@ class CollectionAPITest(TestCase):
                 )
             )
             
+    def test__aggregate_lookup_let_variables_inside_logical_match(self):
+        self.db.orgs.insert_many([{'_id': 1, 'name': 'org one'}, {'_id': 2, 'name': 'org two'}])
+        self.db.accounts.insert_many(
+            [
+                {'_id': 10, 'org_ids': [1], 'active': True},
+                {'_id': 11, 'org_ids': [1, 2], 'active': False},
+                {'_id': 12, 'org_ids': [2], 'active': True},
+            ]
+        )
+        pipeline = [
+            {
+                '$lookup': {
+                    'from': 'accounts',
+                    'as': 'accounts',
+                    'let': {'local_org_id': '$_id'},
+                    'pipeline': [
+                        {
+                            '$match': {
+                                '$and': [
+                                    {'$expr': {'$in': ['$$local_org_id', '$org_ids']}},
+                                    {'active': True},
+                                ]
+                            }
+                        },
+                        {'$project': {'org_ids': 0, 'active': 0}},
+                    ],
+                }
+            },
+            {'$sort': {'_id': 1}},
+        ]
+        self.assertEqual(
+            [
+                {'_id': 1, 'name': 'org one', 'accounts': [{'_id': 10}]},
+                {'_id': 2, 'name': 'org two', 'accounts': [{'_id': 12}]},
+            ],
+            list(self.db.orgs.aggregate(pipeline)),
+        )
+        pipeline[0]['$lookup']['pipeline'][0]['$match'] = {
+            '$or': [{'$expr': {'$in': ['$$local_org_id', '$org_ids']}}, {'_id': 0}]
+        }
+        self.assertEqual(
+            [[10, 11], [11, 12]],
+            [sorted(a['_id'] for a in doc['accounts']) for doc in self.db.orgs.aggregate(pipeline)],
+        )
+
+    def test__aggregate_lookup_let_variable_from_missing_field_stays_missing(self):
+        self.db.events.insert_many([{'_id': 1, 'trigger': {'task_id': 7}}, {'_id': 2, 'trigger': {}}])
+        self.db.tasks.insert_many([{'_id': 70, 'task_id': 7}, {'_id': 80, 'task_id': None}])
+
+        def lookup(expr):
+            pipeline = [
+                {
+                    '$lookup': {
+                        'from': 'tasks',
+                        'as': 'task',
+                        'let': {'local_task_id': '$trigger.task_id'},
+                        'pipeline': [{'$match': {'$expr': expr}}],
+                    }
+                },
+                {'$sort': {'_id': 1}},
+            ]
+            return [[task['_id'] for task in doc['task']] for doc in self.db.events.aggregate(pipeline)]
+
+        self.assertEqual([[70], []], lookup({'$eq': ['$task_id', '$$local_task_id']}))
+        self.assertEqual([[], []], lookup({'$eq': ['$$local_task_id', None]}))
+        converted = self.db.events.aggregate([
+            {
+                '$lookup': {
+                    'from': 'tasks',
+                    'as': 'task',
+                    'let': {'local_task_id': '$trigger.task_id'},
+                    'pipeline': [
+                        {'$match': {'_id': 70}},
+                        {'$project': {'_id': 0, 'v': {'$convert': {'input': '$$local_task_id', 'to': 'int', 'onNull': 0}}}},
+                    ],
+                }
+            },
+            {'$sort': {'_id': 1}},
+        ])
+        self.assertEqual([[{'v': 7}], [{'v': 0}]], [doc['task'] for doc in converted])
+
+    def test__aggregate_convert(self):
+        self.db.items.insert_one(
+            {'_id': 1, 'numeric_string': '42', 'number': 7.9, 'text': 'abc', 'none': None, 'oid': '5f1d7f1e2a3b4c5d6e7f8091'}
+        )
+        actual = list(
+            self.db.items.aggregate(
+                [
+                    {
+                        '$project': {
+                            '_id': 0,
+                            'long_from_string': {'$convert': {'input': '$numeric_string', 'to': 'long'}},
+                            'int_from_double': {'$convert': {'input': '$number', 'to': 'int'}},
+                            'long_by_type_code': {'$convert': {'input': '$numeric_string', 'to': 18}},
+                            'string_from_number': {'$convert': {'input': '$number', 'to': 'string'}},
+                            'object_id': {'$convert': {'input': '$oid', 'to': 'objectId'}},
+                            'null_input': {'$convert': {'input': '$none', 'to': 'long'}},
+                            'missing_input': {'$convert': {'input': '$missing', 'to': 'long'}},
+                            'on_null': {'$convert': {'input': '$missing', 'to': 'long', 'onNull': -1}},
+                            'on_error': {'$convert': {'input': '$text', 'to': 'long', 'onError': None}},
+                        }
+                    }
+                ]
+            )
+        )
+        self.assertEqual(
+            [
+                {
+                    'long_from_string': 42,
+                    'int_from_double': 7,
+                    'long_by_type_code': 42,
+                    'string_from_number': '7.9',
+                    'object_id': ObjectId('5f1d7f1e2a3b4c5d6e7f8091'),
+                    'null_input': None,
+                    'missing_input': None,
+                    'on_null': -1,
+                    'on_error': None,
+                }
+            ],
+            actual,
+        )
+        with self.assertRaises(mongomock.OperationFailure):
+            list(self.db.items.aggregate([{'$project': {'x': {'$convert': {'input': '$text', 'to': 'long'}}}}]))
+        with self.assertRaises(mongomock.OperationFailure):
+            list(self.db.items.aggregate([{'$project': {'x': {'$convert': {'input': '$text'}}}}]))
+
     def test__aggregate_to_object_id(self):
         collection = self.db.collection
         object_id_str = '507f1f77bcf86cd799439011'
